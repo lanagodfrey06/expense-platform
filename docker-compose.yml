@@ -1,0 +1,13 @@
+services:
+  expense-platform:
+    build: .
+    ports:
+      - "5000:5000"
+    environment:
+      DATABASE_PATH: /app/data/expenses.db
+    volumes:
+      - expense-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  expense-data:
