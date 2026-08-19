@@ -2,10 +2,12 @@ import csv
 import io
 import os
 import sqlite3
+from functools import wraps
 from datetime import date, datetime
 from pathlib import Path
 
-from flask import Flask, jsonify, make_response, render_template, request
+from flask import Flask, jsonify, make_response, redirect, render_template, request, session, url_for
+from werkzeug.security import check_password_hash, generate_password_hash
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -13,6 +15,7 @@ DATABASE_PATH = Path(os.getenv("DATABASE_PATH", BASE_DIR / "data" / "expenses.db
 
 app = Flask(__name__)
 app.config["JSON_SORT_KEYS"] = False
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "dev-only-change-this-secret")
 
 CATEGORIES = ["Housing", "Food", "Transport", "Shopping", "Health", "Entertainment", "Utilities", "Travel", "Other"]
 
@@ -46,8 +49,44 @@ def init_db():
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(category, month)
         );
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            email TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
         """
     )
+    # Keep local databases created by earlier versions compatible with accounts.
+    expense_columns = {row["name"] for row in db.execute("PRAGMA table_info(expenses)")}
+    if "user_id" not in expense_columns:
+        db.execute("ALTER TABLE expenses ADD COLUMN user_id INTEGER REFERENCES users(id)")
+    budget_columns = {row["name"] for row in db.execute("PRAGMA table_info(budgets)")}
+    if "user_id" not in budget_columns:
+        db.execute("ALTER TABLE budgets ADD COLUMN user_id INTEGER REFERENCES users(id)")
+    # Older databases used a global (category, month) uniqueness rule. Rebuild
+    # that table once so two accounts can budget the same category independently.
+    budget_index = db.execute("PRAGMA index_list(budgets)").fetchall()
+    legacy_unique = any(
+        index[1] and [column[2] for column in db.execute(f"PRAGMA index_info('{index[1]}')").fetchall()] == ["category", "month"]
+        for index in budget_index
+    )
+    if legacy_unique:
+        db.execute("ALTER TABLE budgets RENAME TO budgets_legacy")
+        db.execute(
+            """CREATE TABLE budgets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                category TEXT NOT NULL,
+                amount REAL NOT NULL CHECK(amount >= 0),
+                month TEXT NOT NULL,
+                user_id INTEGER REFERENCES users(id),
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(category, month, user_id)
+            )"""
+        )
+        db.execute("INSERT INTO budgets (id, category, amount, month, user_id, created_at) SELECT id, category, amount, month, user_id, created_at FROM budgets_legacy")
+        db.execute("DROP TABLE budgets_legacy")
     if db.execute("SELECT COUNT(*) AS count FROM expenses").fetchone()["count"] == 0:
         seed_expenses = [
             ("Rent", 1450, "Housing", "2026-07-01", "Monthly rent"),
@@ -75,6 +114,27 @@ def row_dict(row):
     return dict(row) if row else None
 
 
+def login_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        if "user_id" not in session:
+            if request.path.startswith("/api/"):
+                return jsonify({"error": "Authentication required"}), 401
+            return redirect(url_for("auth", next=request.path))
+        return view(*args, **kwargs)
+    return wrapped
+
+
+def current_user():
+    user_id = session.get("user_id")
+    if not user_id:
+        return None
+    db = get_db()
+    user = db.execute("SELECT id, name, email, created_at FROM users WHERE id = ?", (user_id,)).fetchone()
+    db.close()
+    return row_dict(user)
+
+
 def validate_expense(payload):
     title = str(payload.get("title", "")).strip()
     category = str(payload.get("category", "Other")).strip()
@@ -100,15 +160,16 @@ def month_filter():
     return request.args.get("month", date.today().strftime("%Y-%m"))
 
 
-def dashboard_data(month):
+def dashboard_data(month, user_id):
     db = get_db()
-    total = db.execute("SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE substr(expense_date, 1, 7) = ?", (month,)).fetchone()["value"]
-    count = db.execute("SELECT COUNT(*) AS value FROM expenses WHERE substr(expense_date, 1, 7) = ?", (month,)).fetchone()["value"]
-    previous_month = db.execute("SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE substr(expense_date, 1, 7) = strftime('%Y-%m', date(? || '-01', '-1 month'))", (month,)).fetchone()["value"]
-    by_category = db.execute("SELECT category, ROUND(SUM(amount), 2) AS total FROM expenses WHERE substr(expense_date, 1, 7) = ? GROUP BY category ORDER BY total DESC", (month,)).fetchall()
-    daily = db.execute("SELECT expense_date AS day, ROUND(SUM(amount), 2) AS total FROM expenses WHERE substr(expense_date, 1, 7) = ? GROUP BY expense_date ORDER BY expense_date", (month,)).fetchall()
-    budgets = db.execute("SELECT category, amount FROM budgets WHERE month = ? ORDER BY category", (month,)).fetchall()
-    recent = db.execute("SELECT * FROM expenses ORDER BY expense_date DESC, id DESC LIMIT 8").fetchall()
+    scope = ("user_id = ?", user_id)
+    total = db.execute(f"SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE {scope[0]} AND substr(expense_date, 1, 7) = ?", (user_id, month)).fetchone()["value"]
+    count = db.execute(f"SELECT COUNT(*) AS value FROM expenses WHERE {scope[0]} AND substr(expense_date, 1, 7) = ?", (user_id, month)).fetchone()["value"]
+    previous_month = db.execute(f"SELECT COALESCE(SUM(amount), 0) AS value FROM expenses WHERE {scope[0]} AND substr(expense_date, 1, 7) = strftime('%Y-%m', date(? || '-01', '-1 month'))", (user_id, month)).fetchone()["value"]
+    by_category = db.execute(f"SELECT category, ROUND(SUM(amount), 2) AS total FROM expenses WHERE {scope[0]} AND substr(expense_date, 1, 7) = ? GROUP BY category ORDER BY total DESC", (user_id, month)).fetchall()
+    daily = db.execute(f"SELECT expense_date AS day, ROUND(SUM(amount), 2) AS total FROM expenses WHERE {scope[0]} AND substr(expense_date, 1, 7) = ? GROUP BY expense_date ORDER BY expense_date", (user_id, month)).fetchall()
+    budgets = db.execute("SELECT category, amount FROM budgets WHERE user_id = ? AND month = ? ORDER BY category", (user_id, month)).fetchall()
+    recent = db.execute("SELECT * FROM expenses WHERE user_id = ? ORDER BY expense_date DESC, id DESC LIMIT 8", (user_id,)).fetchall()
     db.close()
     category_totals = [row_dict(row) for row in by_category]
     budget_rows = []
@@ -131,29 +192,81 @@ def dashboard_data(month):
 
 
 @app.route("/")
+@login_required
 def index():
-    return render_template("index.html", categories=CATEGORIES, current_month=date.today().strftime("%Y-%m"))
+    return render_template("index.html", categories=CATEGORIES, current_month=date.today().strftime("%Y-%m"), user=current_user())
+
+
+@app.route("/auth", methods=["GET", "POST"])
+def auth():
+    if session.get("user_id"):
+        return redirect(url_for("index"))
+    error = None
+    mode = request.args.get("mode", "login")
+    if request.method == "POST":
+        mode = request.form.get("mode", "login")
+        email = request.form.get("email", "").strip().lower()
+        password = request.form.get("password", "")
+        db = get_db()
+        if mode == "register":
+            name = request.form.get("name", "").strip()
+            if not name or not email or len(password) < 8:
+                error = "Enter your name and email, and use a password of at least 8 characters."
+            elif db.execute("SELECT id FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone():
+                error = "An account with that email already exists."
+            else:
+                cursor = db.execute("INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)", (name, email, generate_password_hash(password)))
+                db.commit()
+                session.clear()
+                session["user_id"] = cursor.lastrowid
+                db.close()
+                return redirect(url_for("index"))
+        else:
+            user = db.execute("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (email,)).fetchone()
+            if not user or not check_password_hash(user["password_hash"], password):
+                error = "Email or password is incorrect."
+            else:
+                session.clear()
+                session["user_id"] = user["id"]
+                db.close()
+                return redirect(request.args.get("next") or url_for("index"))
+        db.close()
+    return render_template("auth.html", mode=mode, error=error)
+
+
+@app.post("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("auth"))
+
+
+@app.get("/profile")
+@login_required
+def profile():
+    return render_template("profile.html", user=current_user())
 
 
 @app.route("/api/expenses", methods=["GET", "POST"])
+@login_required
 def expenses():
     db = get_db()
+    user_id = session["user_id"]
     if request.method == "POST":
         try:
             values = validate_expense(request.get_json(silent=True) or {})
         except ValueError as error:
             db.close()
             return jsonify({"error": str(error)}), 400
-        cursor = db.execute("INSERT INTO expenses (title, amount, category, expense_date, notes) VALUES (?, ?, ?, ?, ?)", values)
+        cursor = db.execute("INSERT INTO expenses (title, amount, category, expense_date, notes, user_id) VALUES (?, ?, ?, ?, ?, ?)", (*values, user_id))
         db.commit()
         expense = db.execute("SELECT * FROM expenses WHERE id = ?", (cursor.lastrowid,)).fetchone()
         db.close()
         return jsonify(row_dict(expense)), 201
     month = request.args.get("month")
-    query = "SELECT * FROM expenses"
-    params = []
+    query = "SELECT * FROM expenses WHERE user_id = ?"
+    params = [user_id]
     if month:
-        query += " WHERE substr(expense_date, 1, 7) = ?"
+        query += " AND substr(expense_date, 1, 7) = ?"
         params.append(month)
     query += " ORDER BY expense_date DESC, id DESC"
     rows = db.execute(query, params).fetchall()
@@ -162,14 +275,16 @@ def expenses():
 
 
 @app.route("/api/expenses/<int:expense_id>", methods=["PUT", "DELETE"])
+@login_required
 def expense_detail(expense_id):
     db = get_db()
+    user_id = session["user_id"]
     if request.method == "DELETE":
-        cursor = db.execute("DELETE FROM expenses WHERE id = ?", (expense_id,))
+        cursor = db.execute("DELETE FROM expenses WHERE id = ? AND user_id = ?", (expense_id, user_id))
         db.commit()
         db.close()
         return ("", 204) if cursor.rowcount else (jsonify({"error": "Expense not found"}), 404)
-    existing = db.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
+    existing = db.execute("SELECT * FROM expenses WHERE id = ? AND user_id = ?", (expense_id, user_id)).fetchone()
     if not existing:
         db.close()
         return jsonify({"error": "Expense not found"}), 404
@@ -178,7 +293,7 @@ def expense_detail(expense_id):
     except ValueError as error:
         db.close()
         return jsonify({"error": str(error)}), 400
-    db.execute("UPDATE expenses SET title = ?, amount = ?, category = ?, expense_date = ?, notes = ? WHERE id = ?", (*values, expense_id))
+    db.execute("UPDATE expenses SET title = ?, amount = ?, category = ?, expense_date = ?, notes = ? WHERE id = ? AND user_id = ?", (*values, expense_id, user_id))
     db.commit()
     updated = db.execute("SELECT * FROM expenses WHERE id = ?", (expense_id,)).fetchone()
     db.close()
@@ -186,8 +301,10 @@ def expense_detail(expense_id):
 
 
 @app.route("/api/budgets", methods=["GET", "POST"])
+@login_required
 def budgets():
     db = get_db()
+    user_id = session["user_id"]
     if request.method == "POST":
         payload = request.get_json(silent=True) or {}
         category = str(payload.get("category", "")).strip()
@@ -200,25 +317,31 @@ def budgets():
         except (TypeError, ValueError):
             db.close()
             return jsonify({"error": "Category, valid month, and positive amount are required"}), 400
-        db.execute("INSERT INTO budgets (category, amount, month) VALUES (?, ?, ?) ON CONFLICT(category, month) DO UPDATE SET amount = excluded.amount", (category, amount, month))
+        existing = db.execute("SELECT id FROM budgets WHERE user_id = ? AND category = ? AND month = ?", (user_id, category, month)).fetchone()
+        if existing:
+            db.execute("UPDATE budgets SET amount = ? WHERE id = ?", (amount, existing["id"]))
+        else:
+            db.execute("INSERT INTO budgets (category, amount, month, user_id) VALUES (?, ?, ?, ?)", (category, amount, month, user_id))
         db.commit()
     month = request.args.get("month")
-    query = "SELECT * FROM budgets" + (" WHERE month = ?" if month else "") + " ORDER BY month DESC, category"
-    rows = db.execute(query, (month,) if month else ()).fetchall()
+    query = "SELECT * FROM budgets WHERE user_id = ?" + (" AND month = ?" if month else "") + " ORDER BY month DESC, category"
+    rows = db.execute(query, (user_id, month) if month else (user_id,)).fetchall()
     db.close()
     return jsonify([row_dict(row) for row in rows])
 
 
 @app.route("/api/dashboard")
+@login_required
 def dashboard():
-    return jsonify(dashboard_data(month_filter()))
+    return jsonify(dashboard_data(month_filter(), session["user_id"]))
 
 
 @app.route("/api/reports.csv")
+@login_required
 def report_csv():
     month = month_filter()
     db = get_db()
-    rows = db.execute("SELECT expense_date, title, category, amount, notes FROM expenses WHERE substr(expense_date, 1, 7) = ? ORDER BY expense_date", (month,)).fetchall()
+    rows = db.execute("SELECT expense_date, title, category, amount, notes FROM expenses WHERE user_id = ? AND substr(expense_date, 1, 7) = ? ORDER BY expense_date", (session["user_id"], month)).fetchall()
     db.close()
     output = io.StringIO()
     writer = csv.writer(output)
